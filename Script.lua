@@ -1,4 +1,4 @@
--- ZEZ - Shinobi Origins | Mini Boss-Only Camera Aimbot
+-- ZEZ - Shinobi Origins | Fixed Mini Boss Camera Aimbot
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -7,20 +7,20 @@ local Workspace = game:GetService("Workspace")
 local player = Players.LocalPlayer
 local camera = Workspace.CurrentCamera
 
-local MAX_DIST = 600
-local SMOOTHNESS = 0.25
-local SCAN_INTERVAL = 0.15
+local MAX_DIST = 900
+local SMOOTHNESS = 0.30
+local SCAN_INTERVAL = 0.20
+local BOSS_HP_THRESHOLD = 2500
+local FALLBACK_ANY_NPC = false -- خلّيها true لو عايزه يمسك أي NPC لو مفيش بوس ظاهر
 
 local enabled = true
 local unloaded = false
 local lastScan = 0
 local currentBossPart = nil
-local connections = {}
-
-local function trackConn(c)
-	connections[#connections + 1] = c
-	return c
-end
+local activeInput = nil
+local dragStartPos = Vector2.zero
+local boxStartPos = UDim2.new()
+local didDrag = false
 
 local function getGuiParent()
 	if type(gethui) == "function" then
@@ -44,11 +44,13 @@ screenGui.DisplayOrder = 999999
 screenGui.Parent = parentGui
 
 local box = Instance.new("TextButton")
-box.Size = UDim2.fromOffset(108, 42)
+box.Size = UDim2.fromOffset(112, 42)
 box.Position = UDim2.fromOffset(20, 160)
 box.BorderSizePixel = 0
 box.Font = Enum.Font.SourceSansBold
 box.TextSize = 14
+box.AutoButtonColor = false
+box.Active = true
 box.Parent = screenGui
 
 local corner = Instance.new("UICorner")
@@ -75,39 +77,41 @@ local function refreshBox()
 end
 refreshBox()
 
-local dragging, moved, dragStart, startPos = false, false, Vector2.zero, box.Position
-box.InputBegan:Connect(function(i)
-	if unloaded then return end
-	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-		dragging, moved = true, false
-		dragStart = Vector2.new(i.Position.X, i.Position.Y)
-		startPos = box.Position
+-- سحب مضبوط بدون تحرك عند مرور اليد أثناء المشي
+box.InputBegan:Connect(function(input)
+	if unloaded or activeInput then return end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		activeInput = input
+		dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+		boxStartPos = box.Position
+		didDrag = false
 	end
 end)
 
-trackConn(UserInputService.InputChanged:Connect(function(i)
-	if unloaded or not dragging then return end
-	if i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch then
-		local d = Vector2.new(i.Position.X, i.Position.Y) - dragStart
-		if d.Magnitude > 8 then moved = true end
+box.InputChanged:Connect(function(input)
+	if unloaded or input ~= activeInput then return end
+	local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStartPos
+	if delta.Magnitude > 12 then
+		didDrag = true
+	end
+	if didDrag then
 		local vp = (camera and camera.ViewportSize) or Vector2.new(1280, 720)
-		box.Position = UDim2.fromOffset(
-			math.clamp(startPos.X.Offset + d.X, 6, math.max(6, vp.X - box.AbsoluteSize.X - 6)),
-			math.clamp(startPos.Y.Offset + d.Y, 6, math.max(6, vp.Y - box.AbsoluteSize.Y - 6))
-		)
+		local newX = math.clamp(boxStartPos.X.Offset + delta.X, 6, math.max(6, vp.X - box.AbsoluteSize.X - 6))
+		local newY = math.clamp(boxStartPos.Y.Offset + delta.Y, 6, math.max(6, vp.Y - box.AbsoluteSize.Y - 6))
+		box.Position = UDim2.fromOffset(newX, newY)
 	end
-end))
+end)
 
-trackConn(UserInputService.InputEnded:Connect(function(i)
-	if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
-		local wasTap = not moved
-		dragging = false
-		if wasTap then
-			enabled = not enabled
-			refreshBox()
-		end
+box.InputEnded:Connect(function(input)
+	if input ~= activeInput then return end
+	local wasTap = not didDrag
+	activeInput = nil
+	didDrag = false
+	if not unloaded and wasTap then
+		enabled = not enabled
+		refreshBox()
 	end
-end))
+end)
 
 local function isPlayerCharacter(model)
 	for _, plr in ipairs(Players:GetPlayers()) do
@@ -124,49 +128,71 @@ local function isBossModel(model)
 	if model:GetAttribute("IsBoss") == true or model:GetAttribute("Boss") == true then
 		return true
 	end
-	local lowerName = string.lower(model.Name)
-	if string.find(lowerName, "boss", 1, true) then
+
+	local name = string.lower(model.Name)
+	if string.find(name, "boss", 1, true)
+		or string.find(name, "raid", 1, true)
+		or string.find(name, "lord", 1, true)
+		or string.find(name, "king", 1, true) then
 		return true
 	end
-	if hum.MaxHealth >= 5000 then
+
+	if hum.MaxHealth >= BOSS_HP_THRESHOLD then
 		return true
 	end
 	return false
 end
 
-local function findClosestBoss(originPos)
-	local bestPart, bestDist = nil, MAX_DIST
-	local containers = {}
-	for _, n in ipairs({ "Bosses", "Boss", "Enemies", "NPCs", "Mobs" }) do
-		local f = Workspace:FindFirstChild(n)
-		if f then containers[#containers + 1] = f end
-	end
-	if #containers == 0 then containers[1] = Workspace end
+local function findTargetPart(originPos)
+	local bestBoss, bestBossDist = nil, MAX_DIST
+	local bestFallback, bestFallbackDist = nil, MAX_DIST
 
-	local function check(model)
-		if not isBossModel(model) then return end
+	local function evaluate(model)
+		if not model or not model:IsA("Model") or isPlayerCharacter(model) then return end
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then return end
 		local part = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
 		if not part or not part:IsA("BasePart") then return end
-		local d = (part.Position - originPos).Magnitude
-		if d < bestDist then
-			bestDist = d
-			bestPart = part
+
+		local dist = (part.Position - originPos).Magnitude
+		if dist > MAX_DIST then return end
+
+		if isBossModel(model) then
+			if dist < bestBossDist then
+				bestBossDist = dist
+				bestBoss = part
+			end
+		elseif FALLBACK_ANY_NPC and dist < bestFallbackDist then
+			bestFallbackDist = dist
+			bestFallback = part
 		end
 	end
 
-	for _, c in ipairs(containers) do
-		if c == Workspace then
-			for _, ch in ipairs(Workspace:GetChildren()) do check(ch) end
-		else
+	local containers = {}
+	for _, folderName in ipairs({ "Bosses", "Boss", "Enemies", "NPCs", "NPC", "Mobs", "Live" }) do
+		local f = Workspace:FindFirstChild(folderName)
+		if f then containers[#containers + 1] = f end
+	end
+
+	if #containers > 0 then
+		for _, c in ipairs(containers) do
 			for _, desc in ipairs(c:GetDescendants()) do
-				if desc:IsA("Model") then check(desc) end
+				if desc:IsA("Model") then evaluate(desc) end
 			end
 		end
+	else
+		for _, ch in ipairs(Workspace:GetChildren()) do
+			if ch:IsA("Model") then evaluate(ch) end
+		end
 	end
-	return bestPart
+
+	return bestBoss or bestFallback
 end
 
-trackConn(RunService.RenderStepped:Connect(function(dt)
+local BIND_NAME = "ZezBossCameraAim"
+pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end)
+
+RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, function(dt)
 	if unloaded or not enabled then return end
 	camera = Workspace.CurrentCamera
 
@@ -178,7 +204,7 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
 	local now = os.clock()
 	if now - lastScan >= SCAN_INTERVAL then
 		lastScan = now
-		currentBossPart = findClosestBoss(root.Position)
+		currentBossPart = findTargetPart(root.Position)
 	end
 
 	if not currentBossPart or not currentBossPart.Parent then return end
@@ -199,4 +225,4 @@ trackConn(RunService.RenderStepped:Connect(function(dt)
 	if (lookPos - root.Position).Magnitude > 0.05 then
 		root.CFrame = root.CFrame:Lerp(CFrame.lookAt(root.Position, lookPos), alpha)
 	end
-end))
+end)

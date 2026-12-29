@@ -1,4 +1,4 @@
--- ZEZ - Shinobi Origins | Fixed Mini Boss Camera Aimbot
+-- ZEZ - Shinobi Origins | Boss-Only Camera Aimbot + Red Target Circle
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -7,20 +7,22 @@ local Workspace = game:GetService("Workspace")
 local player = Players.LocalPlayer
 local camera = Workspace.CurrentCamera
 
-local MAX_DIST = 900
-local SMOOTHNESS = 0.30
-local SCAN_INTERVAL = 0.20
-local BOSS_HP_THRESHOLD = 2500
-local FALLBACK_ANY_NPC = false -- خلّيها true لو عايزه يمسك أي NPC لو مفيش بوس ظاهر
+local MAX_DIST = 1400
+local SMOOTHNESS = 0.35
+local SCAN_INTERVAL = 0.25
+local BOSS_HP_THRESHOLD = 3000
 
 local enabled = true
 local unloaded = false
 local lastScan = 0
+local currentBossModel = nil
 local currentBossPart = nil
-local activeInput = nil
-local dragStartPos = Vector2.zero
-local boxStartPos = UDim2.new()
-local didDrag = false
+local activeRingAdornee = nil
+
+local activeDragInput = nil
+local dragOrigin = Vector2.zero
+local boxOrigin = UDim2.new()
+local isDragging = false
 
 local function getGuiParent()
 	if type(gethui) == "function" then
@@ -34,6 +36,8 @@ local parentGui = getGuiParent()
 pcall(function()
 	local old = parentGui and parentGui:FindFirstChild("ZezBossAimMini")
 	if old then old:Destroy() end
+	local oldRing = parentGui and parentGui:FindFirstChild("ZezBossRedCircleGui")
+	if oldRing then oldRing:Destroy() end
 end)
 
 local screenGui = Instance.new("ScreenGui")
@@ -44,11 +48,11 @@ screenGui.DisplayOrder = 999999
 screenGui.Parent = parentGui
 
 local box = Instance.new("TextButton")
-box.Size = UDim2.fromOffset(112, 42)
-box.Position = UDim2.fromOffset(20, 160)
+box.Size = UDim2.fromOffset(124, 44)
+box.Position = UDim2.fromOffset(66, 175)
 box.BorderSizePixel = 0
 box.Font = Enum.Font.SourceSansBold
-box.TextSize = 14
+box.TextSize = 13
 box.AutoButtonColor = false
 box.Active = true
 box.Parent = screenGui
@@ -62,6 +66,58 @@ stroke.Thickness = 1.6
 stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 stroke.Parent = box
 
+local distLabel = Instance.new("TextLabel")
+distLabel.Size = UDim2.fromOffset(124, 18)
+distLabel.Position = UDim2.new(0, 0, 1, 2)
+distLabel.BackgroundTransparency = 1
+distLabel.Font = Enum.Font.SourceSansBold
+distLabel.TextSize = 12
+distLabel.TextColor3 = Color3.fromRGB(235, 235, 235)
+distLabel.TextXAlignment = Enum.TextXAlignment.Left
+distLabel.Text = "NO BOSS"
+distLabel.Parent = box
+
+-- الدائرة الحمراء على البوس وقت القفل
+local ringGui = Instance.new("BillboardGui")
+ringGui.Name = "ZezBossRedCircleGui"
+ringGui.Size = UDim2.fromOffset(92, 92)
+ringGui.AlwaysOnTop = true
+ringGui.MaxDistance = math.huge
+ringGui.Enabled = false
+ringGui.Parent = parentGui
+
+local ringFrame = Instance.new("Frame")
+ringFrame.Size = UDim2.fromScale(1, 1)
+ringFrame.BackgroundColor3 = Color3.fromRGB(255, 35, 55)
+ringFrame.BackgroundTransparency = 0.85
+ringFrame.BorderSizePixel = 0
+ringFrame.Parent = ringGui
+
+local ringCorner = Instance.new("UICorner")
+ringCorner.CornerRadius = UDim.new(1, 0)
+ringCorner.Parent = ringFrame
+
+local ringStroke = Instance.new("UIStroke")
+ringStroke.Color = Color3.fromRGB(255, 30, 50)
+ringStroke.Thickness = 3
+ringStroke.Transparency = 0.05
+ringStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+ringStroke.Parent = ringFrame
+
+local function setRedCircleTarget(part)
+	if not part or not part.Parent or not enabled or unloaded then
+		ringGui.Adornee = nil
+		ringGui.Enabled = false
+		activeRingAdornee = nil
+		return
+	end
+	if activeRingAdornee ~= part then
+		ringGui.Adornee = part
+		activeRingAdornee = part
+	end
+	ringGui.Enabled = true
+end
+
 local function refreshBox()
 	if enabled then
 		box.Text = "BOSS AIM: ON"
@@ -73,40 +129,43 @@ local function refreshBox()
 		box.TextColor3 = Color3.fromRGB(255, 95, 105)
 		box.BackgroundColor3 = Color3.fromRGB(36, 14, 18)
 		stroke.Color = Color3.fromRGB(255, 45, 65)
+		setRedCircleTarget(nil)
 	end
 end
 refreshBox()
 
--- سحب مضبوط بدون تحرك عند مرور اليد أثناء المشي
+-- سحب مضبوط للموبايل بدون تحرك عند مرور الجويستك
 box.InputBegan:Connect(function(input)
-	if unloaded or activeInput then return end
-	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		activeInput = input
-		dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
-		boxStartPos = box.Position
-		didDrag = false
+	if unloaded or activeDragInput then return end
+	if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		activeDragInput = input
+		dragOrigin = Vector2.new(input.Position.X, input.Position.Y)
+		boxOrigin = box.Position
+		isDragging = false
 	end
 end)
 
-box.InputChanged:Connect(function(input)
-	if unloaded or input ~= activeInput then return end
-	local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStartPos
-	if delta.Magnitude > 12 then
-		didDrag = true
-	end
-	if didDrag then
-		local vp = (camera and camera.ViewportSize) or Vector2.new(1280, 720)
-		local newX = math.clamp(boxStartPos.X.Offset + delta.X, 6, math.max(6, vp.X - box.AbsoluteSize.X - 6))
-		local newY = math.clamp(boxStartPos.Y.Offset + delta.Y, 6, math.max(6, vp.Y - box.AbsoluteSize.Y - 6))
-		box.Position = UDim2.fromOffset(newX, newY)
+UserInputService.InputChanged:Connect(function(input)
+	if unloaded or input ~= activeDragInput then return end
+	if input.UserInputState == Enum.UserInputState.Change then
+		local delta = Vector2.new(input.Position.X, input.Position.Y) - dragOrigin
+		if delta.Magnitude > 18 then
+			isDragging = true
+		end
+		if isDragging then
+			local vp = (camera and camera.ViewportSize) or Vector2.new(1280, 720)
+			local x = math.clamp(boxOrigin.X.Offset + delta.X, 6, math.max(6, vp.X - box.AbsoluteSize.X - 6))
+			local y = math.clamp(boxOrigin.Y.Offset + delta.Y, 6, math.max(6, vp.Y - box.AbsoluteSize.Y - 26))
+			box.Position = UDim2.fromOffset(x, y)
+		end
 	end
 end)
 
-box.InputEnded:Connect(function(input)
-	if input ~= activeInput then return end
-	local wasTap = not didDrag
-	activeInput = nil
-	didDrag = false
+UserInputService.InputEnded:Connect(function(input)
+	if input ~= activeDragInput then return end
+	local wasTap = not isDragging
+	activeDragInput = nil
+	isDragging = false
 	if not unloaded and wasTap then
 		enabled = not enabled
 		refreshBox()
@@ -118,6 +177,13 @@ local function isPlayerCharacter(model)
 		if plr.Character == model then return true end
 	end
 	return false
+end
+
+local function getAimPart(model)
+	return model:FindFirstChild("Head")
+		or model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("UpperTorso")
+		or model:FindFirstChild("Torso")
 end
 
 local function isBossModel(model)
@@ -133,7 +199,9 @@ local function isBossModel(model)
 	if string.find(name, "boss", 1, true)
 		or string.find(name, "raid", 1, true)
 		or string.find(name, "lord", 1, true)
-		or string.find(name, "king", 1, true) then
+		or string.find(name, "king", 1, true)
+		or string.find(name, "minato", 1, true)
+		or string.find(name, "مينادو", 1, true) then
 		return true
 	end
 
@@ -143,86 +211,106 @@ local function isBossModel(model)
 	return false
 end
 
-local function findTargetPart(originPos)
-	local bestBoss, bestBossDist = nil, MAX_DIST
-	local bestFallback, bestFallbackDist = nil, MAX_DIST
+local function findClosestBoss(originPos)
+	local bestModel, bestPart, bestDist = nil, nil, MAX_DIST
 
-	local function evaluate(model)
-		if not model or not model:IsA("Model") or isPlayerCharacter(model) then return end
-		local hum = model:FindFirstChildOfClass("Humanoid")
-		if not hum or hum.Health <= 0 then return end
-		local part = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
+	local function checkModel(model)
+		if not isBossModel(model) then return end
+		local part = getAimPart(model)
 		if not part or not part:IsA("BasePart") then return end
-
-		local dist = (part.Position - originPos).Magnitude
-		if dist > MAX_DIST then return end
-
-		if isBossModel(model) then
-			if dist < bestBossDist then
-				bestBossDist = dist
-				bestBoss = part
-			end
-		elseif FALLBACK_ANY_NPC and dist < bestFallbackDist then
-			bestFallbackDist = dist
-			bestFallback = part
+		local d = (part.Position - originPos).Magnitude
+		if d < bestDist then
+			bestDist = d
+			bestModel = model
+			bestPart = part
 		end
 	end
 
-	local containers = {}
-	for _, folderName in ipairs({ "Bosses", "Boss", "Enemies", "NPCs", "NPC", "Mobs", "Live" }) do
-		local f = Workspace:FindFirstChild(folderName)
-		if f then containers[#containers + 1] = f end
-	end
-
-	if #containers > 0 then
-		for _, c in ipairs(containers) do
-			for _, desc in ipairs(c:GetDescendants()) do
-				if desc:IsA("Model") then evaluate(desc) end
+	local folders = { "Bosses", "Boss", "Enemies", "NPCs", "NPC", "Mobs", "Living", "Characters" }
+	local foundAnyFolder = false
+	for _, fname in ipairs(folders) do
+		local f = Workspace:FindFirstChild(fname)
+		if f then
+			foundAnyFolder = true
+			for _, desc in ipairs(f:GetDescendants()) do
+				if desc:IsA("Model") then checkModel(desc) end
 			end
 		end
-	else
-		for _, ch in ipairs(Workspace:GetChildren()) do
-			if ch:IsA("Model") then evaluate(ch) end
+	end
+
+	if not foundAnyFolder or not bestPart then
+		for _, desc in ipairs(Workspace:GetDescendants()) do
+			if desc:IsA("Model") and desc:FindFirstChildOfClass("Humanoid") then
+				checkModel(desc)
+			end
 		end
 	end
 
-	return bestBoss or bestFallback
+	return bestModel, bestPart
 end
 
-local BIND_NAME = "ZezBossCameraAim"
-pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end)
-
-RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 1, function(dt)
-	if unloaded or not enabled then return end
+local function applyAim(dt)
+	if unloaded or not enabled then
+		setRedCircleTarget(nil)
+		return
+	end
 	camera = Workspace.CurrentCamera
 
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not root or not hum or hum.Health <= 0 then return end
+	if not root or not hum or hum.Health <= 0 then
+		setRedCircleTarget(nil)
+		return
+	end
 
 	local now = os.clock()
 	if now - lastScan >= SCAN_INTERVAL then
 		lastScan = now
-		currentBossPart = findTargetPart(root.Position)
+		currentBossModel, currentBossPart = findClosestBoss(root.Position)
 	end
 
-	if not currentBossPart or not currentBossPart.Parent then return end
-	local targetHum = currentBossPart.Parent:FindFirstChildOfClass("Humanoid")
-	if not targetHum or targetHum.Health <= 0 then
-		currentBossPart = nil
+	if not currentBossModel or not currentBossPart or not currentBossPart.Parent then
+		distLabel.Text = "NO BOSS"
+		setRedCircleTarget(nil)
 		return
 	end
+
+	local targetHum = currentBossModel:FindFirstChildOfClass("Humanoid")
+	if not targetHum or targetHum.Health <= 0 then
+		currentBossModel, currentBossPart = nil, nil
+		distLabel.Text = "NO BOSS"
+		setRedCircleTarget(nil)
+		return
+	end
+
+	setRedCircleTarget(currentBossPart)
+
+	local d = math.floor((currentBossPart.Position - root.Position).Magnitude)
+	distLabel.Text = string.format("%s | %dm", currentBossModel.Name, d)
 
 	local aimPos = currentBossPart.Position
 	local alpha = math.clamp(SMOOTHNESS * dt * 60, 0, 1)
 
 	if camera then
-		camera.CFrame = camera.CFrame:Lerp(CFrame.new(camera.CFrame.Position, aimPos), alpha)
+		local camPos = camera.CFrame.Position
+		camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(camPos, aimPos), alpha)
 	end
 
 	local lookPos = Vector3.new(aimPos.X, root.Position.Y, aimPos.Z)
 	if (lookPos - root.Position).Magnitude > 0.05 then
+		local prevAutoRotate = hum.AutoRotate
+		hum.AutoRotate = false
 		root.CFrame = root.CFrame:Lerp(CFrame.lookAt(root.Position, lookPos), alpha)
+		hum.AutoRotate = prevAutoRotate
 	end
+end
+
+local BIND_NAME = "ZezBossCameraAim"
+pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end)
+RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Camera.Value + 2, applyAim)
+
+RunService.RenderStepped:Connect(function(dt)
+	if unloaded or not enabled then return end
+	applyAim(dt)
 end)

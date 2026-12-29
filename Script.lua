@@ -1,4 +1,4 @@
--- ZEZ - Shinobi Origins | Boss-Only Camera Aimbot + Red Target Circle
+-- ZEZ - Shinobi Origins | Boss-Only Camera Aimbot (Strict <= 300m) + Tiny Red Circle
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -7,7 +7,7 @@ local Workspace = game:GetService("Workspace")
 local player = Players.LocalPlayer
 local camera = Workspace.CurrentCamera
 
-local MAX_DIST = 1400
+local MAX_DIST = 300
 local SMOOTHNESS = 0.35
 local SCAN_INTERVAL = 0.25
 local BOSS_HP_THRESHOLD = 3000
@@ -67,29 +67,29 @@ stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 stroke.Parent = box
 
 local distLabel = Instance.new("TextLabel")
-distLabel.Size = UDim2.fromOffset(124, 18)
+distLabel.Size = UDim2.fromOffset(140, 18)
 distLabel.Position = UDim2.new(0, 0, 1, 2)
 distLabel.BackgroundTransparency = 1
 distLabel.Font = Enum.Font.SourceSansBold
 distLabel.TextSize = 12
 distLabel.TextColor3 = Color3.fromRGB(235, 235, 235)
 distLabel.TextXAlignment = Enum.TextXAlignment.Left
-distLabel.Text = "NO BOSS"
+distLabel.Text = "NO BOSS (>300m)"
 distLabel.Parent = box
 
--- الدائرة الحمراء على البوس وقت القفل
+-- دائرة حمراء صغيرة جداً على البوس وقت القفل (داخل 300 متر فقط)
 local ringGui = Instance.new("BillboardGui")
 ringGui.Name = "ZezBossRedCircleGui"
-ringGui.Size = UDim2.fromOffset(92, 92)
+ringGui.Size = UDim2.fromOffset(30, 30)
 ringGui.AlwaysOnTop = true
-ringGui.MaxDistance = math.huge
+ringGui.MaxDistance = MAX_DIST
 ringGui.Enabled = false
 ringGui.Parent = parentGui
 
 local ringFrame = Instance.new("Frame")
 ringFrame.Size = UDim2.fromScale(1, 1)
 ringFrame.BackgroundColor3 = Color3.fromRGB(255, 35, 55)
-ringFrame.BackgroundTransparency = 0.85
+ringFrame.BackgroundTransparency = 0.92
 ringFrame.BorderSizePixel = 0
 ringFrame.Parent = ringGui
 
@@ -99,7 +99,7 @@ ringCorner.Parent = ringFrame
 
 local ringStroke = Instance.new("UIStroke")
 ringStroke.Color = Color3.fromRGB(255, 30, 50)
-ringStroke.Thickness = 3
+ringStroke.Thickness = 1.8
 ringStroke.Transparency = 0.05
 ringStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 ringStroke.Parent = ringFrame
@@ -201,6 +201,7 @@ local function isBossModel(model)
 		or string.find(name, "lord", 1, true)
 		or string.find(name, "king", 1, true)
 		or string.find(name, "minato", 1, true)
+		or string.find(name, "obuto", 1, true)
 		or string.find(name, "مينادو", 1, true) then
 		return true
 	end
@@ -219,7 +220,7 @@ local function findClosestBoss(originPos)
 		local part = getAimPart(model)
 		if not part or not part:IsA("BasePart") then return end
 		local d = (part.Position - originPos).Magnitude
-		if d < bestDist then
+		if d <= MAX_DIST and d < bestDist then
 			bestDist = d
 			bestModel = model
 			bestPart = part
@@ -271,23 +272,22 @@ local function applyAim(dt)
 	end
 
 	if not currentBossModel or not currentBossPart or not currentBossPart.Parent then
-		distLabel.Text = "NO BOSS"
+		distLabel.Text = "NO BOSS (>300m)"
 		setRedCircleTarget(nil)
 		return
 	end
 
 	local targetHum = currentBossModel:FindFirstChildOfClass("Humanoid")
-	if not targetHum or targetHum.Health <= 0 then
+	local d = (currentBossPart.Position - root.Position).Magnitude
+	if not targetHum or targetHum.Health <= 0 or d > MAX_DIST then
 		currentBossModel, currentBossPart = nil, nil
-		distLabel.Text = "NO BOSS"
+		distLabel.Text = "NO BOSS (>300m)"
 		setRedCircleTarget(nil)
 		return
 	end
 
 	setRedCircleTarget(currentBossPart)
-
-	local d = math.floor((currentBossPart.Position - root.Position).Magnitude)
-	distLabel.Text = string.format("%s | %dm", currentBossModel.Name, d)
+	distLabel.Text = string.format("%s | %dm", currentBossModel.Name, math.floor(d))
 
 	local aimPos = currentBossPart.Position
 	local alpha = math.clamp(SMOOTHNESS * dt * 60, 0, 1)
